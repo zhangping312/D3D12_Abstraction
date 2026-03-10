@@ -1,0 +1,204 @@
+{
+	// See https://go.microsoft.com/fwlink/?LinkId=733558
+	// for the documentation about the tasks.json format
+	"version": "2.0.0",
+	"tasks": [
+		/////////////////////////////////////////////
+		// # Cleaning (xmake)
+		/////////////////////////////////////////////
+
+		// ## Clean build files
+		{
+			"label": "Clean",
+			"type": "shell",
+			"group": "none",
+			"command": "xmake",
+			"args": ["clean", "-a"],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			}
+		},
+
+		// ## Clean all (including .xmake cache)
+		{
+			"label": "Clean All",
+			"type": "shell",
+			"group": "none",
+			"command": "xmake",
+			"args": ["clean-all"],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			}
+		},
+
+		/////////////////////////////////////////////
+		// # Configure (xmake)
+		/////////////////////////////////////////////
+
+		{
+			"label": "Configure",
+			"type": "shell",
+			"group": "none",
+			"command": "xmake",
+			"args": [
+				"f",
+				"-m",
+				"${input:buildMode}",
+				"-y"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			}
+		},
+
+		/////////////////////////////////////////////
+		// # Build (xmake)
+		/////////////////////////////////////////////
+
+		// ## Build specific target
+		{
+			"label": "Build",
+			"type": "shell",
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			},
+			"dependsOn": ["Configure"],
+			"command": "xmake",
+			"args": [
+				"build",
+				"-v",
+				"${input:buildTarget}"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"problemMatcher": ["$msCompile", "$gcc"],
+			"presentation": {
+				"reveal": "always"
+			}
+		},
+
+		// ## Build all targets
+		{
+			"label": "Build All",
+			"type": "shell",
+			"group": "build",
+			"dependsOn": ["Configure"],
+			"command": "xmake",
+			"args": [
+				"build",
+				"-v",
+				"-a"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"problemMatcher": ["$msCompile", "$gcc"],
+			"presentation": {
+				"reveal": "always"
+			}
+		},
+
+		// ## Rebuild specific target
+		{
+			"label": "Rebuild",
+			"type": "shell",
+			"group": "build",
+			"dependsOn": ["Configure"],
+			"command": "xmake",
+			"args": [
+				"build",
+				"-r",
+				"-v",
+				"${input:buildTarget}"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"problemMatcher": ["$msCompile", "$gcc"],
+			"presentation": {
+				"reveal": "always"
+			}
+		},
+
+		// ## Rebuild all targets
+		{
+			"label": "Rebuild All",
+			"type": "shell",
+			"group": "build",
+			"dependsOn": ["Configure"],
+			"command": "xmake",
+			"args": [
+				"build",
+				"-r",
+				"-v",
+				"-a"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			},
+			"problemMatcher": ["$msCompile", "$gcc"],
+			"presentation": {
+				"reveal": "always"
+			}
+		},
+
+		/////////////////////////////////////////////
+		// # Run (xmake)
+		/////////////////////////////////////////////
+
+		{
+			"label": "Run",
+			"type": "shell",
+			"group": "none",
+			"dependsOn": ["Build"],
+			"command": "xmake",
+			"args": [
+				"run",
+				"${input:buildTarget}"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			}
+		},
+
+		/////////////////////////////////////////////
+		// # Generate VS Project
+		/////////////////////////////////////////////
+
+		{
+			"label": "Generate VS Project",
+			"type": "shell",
+			"group": "none",
+			"command": "xmake",
+			"args": ["vs"],
+			"options": {
+				"cwd": "${workspaceFolder}"
+			}
+		}
+	],
+
+	"inputs": [
+		{
+			// 标识
+			"id": "buildTarget",
+			// UI上的描述
+			"description": "Select target to build:",
+			// 默认值
+			"default": "D3D12Framework",
+			// 类型，只有3个选项"promptString", "pickString", "command"
+			"type": "pickString",
+			// 选项 (根据 xmake.lua 中的 target 名称)
+			"options": ["D3D12Framework"]
+		},
+		{
+			"id": "buildMode",
+			"description": "Select build mode:",
+			"default": "debug",
+			"type": "pickString",
+			// xmake 使用小写的 debug/release
+			"options": ["debug", "release"]
+		}
+	]
+}

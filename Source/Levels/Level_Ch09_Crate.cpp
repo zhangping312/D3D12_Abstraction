@@ -1,0 +1,574 @@
+//***************************************************************************************
+// Level_Ch09_Crate.cpp
+// 
+// Chapter 9: Texturing - Crate Demo
+// Based on CrateApp.cpp by Frank Luna (C) 2015 All Rights Reserved.
+//***************************************************************************************
+
+#include "Levels/Level_Ch09_Crate.hpp"
+#include "Core/Application.hpp"
+#include "Graphics/GeometryGenerator.hpp"
+#include "Graphics/DDSTextureLoader.hpp"
+
+#ifdef HAS_IMGUI
+#include <imgui.h>
+#endif
+
+using namespace DirectX;
+
+namespace Framework
+{
+    void Level_Ch09_Crate::OnLoad(Application* app)
+    {
+        Level::OnLoad(app);
+
+        ThrowIfFailed(app->GetCommandList()->Reset(app->GetCommandAllocator(), nullptr));
+
+        m_CbvSrvDescriptorSize = app->GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        LoadTextures();
+        BuildRootSignature();
+        BuildDescriptorHeaps();
+        BuildShadersAndInputLayout();
+        BuildBoxGeometry();
+        BuildMaterials();
+        BuildRenderItems();
+        BuildFrameResources();
+        BuildPSOs();
+
+        ThrowIfFailed(app->GetCommandList()->Close());
+        ID3D12CommandList* cmdsLists[] = { app->GetCommandList() };
+        app->GetCommandQueue()->ExecuteCommandLists(_countof(cmdsLists), cmdsLists);
+
+        app->FlushCommandQueue();
+    }
+
+    void Level_Ch09_Crate::OnUnload()
+    {
+        if (m_App) m_App->FlushCommandQueue();
+
+        m_FrameResources.clear();
+        m_AllRitems.clear();
+        m_OpaqueRitems.clear();
+        m_Geometries.clear();
+        m_Materials.clear();
+        m_Textures.clear();
+        m_Shaders.clear();
+        m_OpaquePSO.Reset();
+        m_SrvDescriptorHeap.Reset();
+        m_RootSignature.Reset();
+
+        Level::OnUnload();
+    }
+
+    void Level_Ch09_Crate::OnResize(uint32 width, uint32 height)
+    {
+        XMMATRIX P = XMMatrixPerspectiveFovLH(0.25f * MathHelper::Pi, m_App->GetAspectRatio(), 1.0f, 1000.0f);
+        XMStoreFloat4x4(&m_Proj, P);
+    }
+
+    void Level_Ch09_Crate::Update(const GameTimer& timer)
+    {
+        UpdateCamera(timer);
+
+        m_CurrFrameResourceIndex = (m_CurrFrameResourceIndex + 1) % NumFrameResources;
+        m_CurrFrameResource = m_FrameResources[m_CurrFrameResourceIndex].get();
+
+        if (m_CurrFrameResource->Fence != 0 && m_App->GetFence()->GetCompletedValue() < m_CurrFrameResource->Fence)
+        {
+            HANDLE eventHandle = CreateEventEx(nullptr, nullptr, false, EVENT_ALL_ACCESS);
+            ThrowIfFailed(m_App->GetFence()->SetEventOnCompletion(m_CurrFrameResource->Fence, eventHandle));
+            WaitForSingleObject(eventHandle, INFINITE);
+            CloseHandle(eventHandle);
+        }
+
+        UpdateObjectCBs(timer);
+        UpdateMaterialCBs(timer);
+        UpdateMainPassCB(timer);
+    }
+
+    void Level_Ch09_Crate::Render(const GameTimer& timer)
+    {
+        auto cmdListAlloc = m_CurrFrameResource->CmdListAlloc.Get();
+        auto cmdList = m_App->GetCommandList();
+        auto cmdQueue = m_App->GetCommandQueue();
+
+        ThrowIfFailed(cmdListAlloc->Reset());
+        ThrowIfFailed(cmdList->Reset(cmdListAlloc, m_OpaquePSO.Get()));
+
+        auto viewport = m_App->GetScreenViewport();
+        auto scissorRect = m_App->GetScissorRect();
+        cmdList->RSSetViewports(1, &viewport);
+        cmdList->RSSetScissorRects(1, &scissorRect);
+
+        auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
+            m_App->CurrentBackBuffer(),
+            D3D12_RESOURCE_STATE_PRESENT,
+            D3D12_RESOURCE_STATE_RENDER_TARGET);
+        cmdList->ResourceBarrier(1, &barrier);
+
+        cmdList->ClearRenderTargetView(m_App->CurrentBackBufferView(), Colors::LightSteelBlue, 0, nullptr);
+        cmdList->ClearDepthStencilView(m_App->DepthStencilView(),
+            D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+
+        auto currentBackBufferView = m_App->CurrentBackBufferView();
+        auto depthStencilView = m_App->DepthStencilView();
+        cmdList->OMSetRenderTargets(1, &currentBackBufferView, true, &depthStencilView);
+
+        ID3D12DescriptorHeap* descriptorHeaps[] = { m_SrvDescriptorHeap.Get() };
+        cmdList->SetDescriptorHeaps(_countof(descriptorHeaps), descriptorHeaps);
+
+        cmdList->SetGraphicsRootSignature(m_RootSignature.Get());
+
+        auto passCB = m_CurrFrameResource->PassCB->Resource();
+        cmdList->SetGraphicsRootConstantBufferView(2, passCB->GetGPUVirtualAddress());
+
+        DrawRenderItems(cmdList, m_OpaqueRitems);
+
+        barrier = CD3DX12_RESOURCE_BARRIER::Transition(
+            m_App->CurrentBackBuffer(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT);
+        cmdList->ResourceBarrier(1, &barrier);
+
+        ThrowIfFailed(cmdList->Close());
+
+        ID3D12CommandList* cmdsLists[] = { cmdList };
+        cmdQueue->ExecuteCommandLists(_countof(cmdsLists), cmdsLists);
+
+        m_App->Present();
+
+        m_CurrFrameResource->Fence = ++m_App->GetCurrentFence();
+        cmdQueue->Signal(m_App->GetFence(), m_App->GetCurrentFence());
+    }
+
+    void Level_Ch09_Crate::OnGUI()
+    {
+#ifdef HAS_IMGUI
+        ImGui::Begin("Chapter 9: Crate");
+        ImGui::Text("Controls:");
+        ImGui::BulletText("Left mouse: Rotate camera");
+        ImGui::BulletText("Right mouse: Zoom");
+        ImGui::Separator();
+        ImGui::SliderFloat("Theta", &m_Theta, 0.0f, XM_2PI);
+        ImGui::SliderFloat("Phi", &m_Phi, 0.1f, XM_PI - 0.1f);
+        ImGui::SliderFloat("Radius", &m_Radius, 1.0f, 10.0f);
+        ImGui::End();
+#endif
+    }
+
+    void Level_Ch09_Crate::OnMouseDown(WPARAM btnState, int x, int y)
+    {
+        m_LastMousePos.x = x;
+        m_LastMousePos.y = y;
+    }
+
+    void Level_Ch09_Crate::OnMouseUp(WPARAM btnState, int x, int y)
+    {
+    }
+
+    void Level_Ch09_Crate::OnMouseMove(WPARAM btnState, int x, int y)
+    {
+        if ((btnState & MK_LBUTTON) != 0)
+        {
+            float dx = XMConvertToRadians(0.25f * static_cast<float>(x - m_LastMousePos.x));
+            float dy = XMConvertToRadians(0.25f * static_cast<float>(y - m_LastMousePos.y));
+
+            m_Theta += dx;
+            m_Phi += dy;
+            m_Phi = MathHelper::Clamp(m_Phi, 0.1f, MathHelper::Pi - 0.1f);
+        }
+        else if ((btnState & MK_RBUTTON) != 0)
+        {
+            float dx = 0.05f * static_cast<float>(x - m_LastMousePos.x);
+            float dy = 0.05f * static_cast<float>(y - m_LastMousePos.y);
+
+            m_Radius += dx - dy;
+            m_Radius = MathHelper::Clamp(m_Radius, 1.0f, 15.0f);
+        }
+
+        m_LastMousePos.x = x;
+        m_LastMousePos.y = y;
+    }
+
+    void Level_Ch09_Crate::UpdateCamera(const GameTimer& timer)
+    {
+        m_EyePos.x = m_Radius * sinf(m_Phi) * cosf(m_Theta);
+        m_EyePos.z = m_Radius * sinf(m_Phi) * sinf(m_Theta);
+        m_EyePos.y = m_Radius * cosf(m_Phi);
+
+        XMVECTOR pos = XMVectorSet(m_EyePos.x, m_EyePos.y, m_EyePos.z, 1.0f);
+        XMVECTOR target = XMVectorZero();
+        XMVECTOR up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+
+        XMMATRIX view = XMMatrixLookAtLH(pos, target, up);
+        XMStoreFloat4x4(&m_View, view);
+    }
+
+    void Level_Ch09_Crate::UpdateObjectCBs(const GameTimer& timer)
+    {
+        auto currObjectCB = m_CurrFrameResource->ObjectCB.get();
+        for (auto& e : m_AllRitems)
+        {
+            if (e->NumFramesDirty > 0)
+            {
+                XMMATRIX world = XMLoadFloat4x4(&e->World);
+                XMMATRIX texTransform = XMLoadFloat4x4(&e->TexTransform);
+
+                ObjectConstants objConstants;
+                XMStoreFloat4x4(&objConstants.World, XMMatrixTranspose(world));
+                XMStoreFloat4x4(&objConstants.TexTransform, XMMatrixTranspose(texTransform));
+
+                currObjectCB->CopyData(e->ObjCBIndex, objConstants);
+                e->NumFramesDirty--;
+            }
+        }
+    }
+
+    void Level_Ch09_Crate::UpdateMaterialCBs(const GameTimer& timer)
+    {
+        auto currMaterialCB = m_CurrFrameResource->MaterialCB.get();
+        for (auto& e : m_Materials)
+        {
+            Material* mat = e.second.get();
+            if (mat->NumFramesDirty > 0)
+            {
+                XMMATRIX matTransform = XMLoadFloat4x4(&mat->MatTransform);
+
+                MaterialConstants matConstants;
+                matConstants.DiffuseAlbedo = mat->DiffuseAlbedo;
+                matConstants.FresnelR0 = mat->FresnelR0;
+                matConstants.Roughness = mat->Roughness;
+                XMStoreFloat4x4(&matConstants.MatTransform, XMMatrixTranspose(matTransform));
+
+                currMaterialCB->CopyData(mat->MatCBIndex, matConstants);
+                mat->NumFramesDirty--;
+            }
+        }
+    }
+
+    void Level_Ch09_Crate::UpdateMainPassCB(const GameTimer& timer)
+    {
+        XMMATRIX view = XMLoadFloat4x4(&m_View);
+        XMMATRIX proj = XMLoadFloat4x4(&m_Proj);
+
+        XMMATRIX viewProj = XMMatrixMultiply(view, proj);
+        auto detView = XMMatrixDeterminant(view);
+        auto detProj = XMMatrixDeterminant(proj);
+        auto detViewProj = XMMatrixDeterminant(viewProj);
+        XMMATRIX invView = XMMatrixInverse(&detView, view);
+        XMMATRIX invProj = XMMatrixInverse(&detProj, proj);
+        XMMATRIX invViewProj = XMMatrixInverse(&detViewProj, viewProj);
+
+        XMStoreFloat4x4(&m_MainPassCB.View, XMMatrixTranspose(view));
+        XMStoreFloat4x4(&m_MainPassCB.InvView, XMMatrixTranspose(invView));
+        XMStoreFloat4x4(&m_MainPassCB.Proj, XMMatrixTranspose(proj));
+        XMStoreFloat4x4(&m_MainPassCB.InvProj, XMMatrixTranspose(invProj));
+        XMStoreFloat4x4(&m_MainPassCB.ViewProj, XMMatrixTranspose(viewProj));
+        XMStoreFloat4x4(&m_MainPassCB.InvViewProj, XMMatrixTranspose(invViewProj));
+        m_MainPassCB.EyePosW = m_EyePos;
+        m_MainPassCB.RenderTargetSize = XMFLOAT2((float)m_App->GetClientWidth(), (float)m_App->GetClientHeight());
+        m_MainPassCB.InvRenderTargetSize = XMFLOAT2(1.0f / m_App->GetClientWidth(), 1.0f / m_App->GetClientHeight());
+        m_MainPassCB.NearZ = 1.0f;
+        m_MainPassCB.FarZ = 1000.0f;
+        m_MainPassCB.TotalTime = timer.TotalTime();
+        m_MainPassCB.DeltaTime = timer.DeltaTime();
+        m_MainPassCB.AmbientLight = { 0.25f, 0.25f, 0.35f, 1.0f };
+
+        m_MainPassCB.Lights[0].Direction = { 0.57735f, -0.57735f, 0.57735f };
+        m_MainPassCB.Lights[0].Strength = { 0.6f, 0.6f, 0.6f };
+        m_MainPassCB.Lights[1].Direction = { -0.57735f, -0.57735f, 0.57735f };
+        m_MainPassCB.Lights[1].Strength = { 0.3f, 0.3f, 0.3f };
+        m_MainPassCB.Lights[2].Direction = { 0.0f, -0.707f, -0.707f };
+        m_MainPassCB.Lights[2].Strength = { 0.15f, 0.15f, 0.15f };
+
+        auto currPassCB = m_CurrFrameResource->PassCB.get();
+        currPassCB->CopyData(0, m_MainPassCB);
+    }
+
+    void Level_Ch09_Crate::LoadTextures()
+    {
+        auto woodCrateTex = MakeUnique<Texture>();
+        woodCrateTex->Name = "woodCrateTex";
+        woodCrateTex->Filename = L"Assets/Textures/WoodCrate01.dds";
+        ThrowIfFailed(DirectX::CreateDDSTextureFromFile12(m_App->GetDevice(),
+            m_App->GetCommandList(), woodCrateTex->Filename.c_str(),
+            woodCrateTex->Resource, woodCrateTex->UploadHeap));
+
+        m_Textures[woodCrateTex->Name] = std::move(woodCrateTex);
+    }
+
+    void Level_Ch09_Crate::BuildRootSignature()
+    {
+        CD3DX12_DESCRIPTOR_RANGE texTable;
+        texTable.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
+
+        CD3DX12_ROOT_PARAMETER slotRootParameter[4];
+        slotRootParameter[0].InitAsDescriptorTable(1, &texTable, D3D12_SHADER_VISIBILITY_PIXEL);
+        slotRootParameter[1].InitAsConstantBufferView(0);
+        slotRootParameter[2].InitAsConstantBufferView(1);
+        slotRootParameter[3].InitAsConstantBufferView(2);
+
+        auto staticSamplers = GetStaticSamplers();
+
+        CD3DX12_ROOT_SIGNATURE_DESC rootSigDesc(4, slotRootParameter,
+            (UINT)staticSamplers.size(), staticSamplers.data(),
+            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+
+        ComPtr<ID3DBlob> serializedRootSig = nullptr;
+        ComPtr<ID3DBlob> errorBlob = nullptr;
+        HRESULT hr = D3D12SerializeRootSignature(&rootSigDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+            serializedRootSig.GetAddressOf(), errorBlob.GetAddressOf());
+
+        if (errorBlob != nullptr)
+        {
+            OutputDebugStringA(reinterpret_cast<char*>(errorBlob->GetBufferPointer()));
+        }
+        ThrowIfFailed(hr);
+
+        ThrowIfFailed(m_App->GetDevice()->CreateRootSignature(
+            0,
+            serializedRootSig->GetBufferPointer(),
+            serializedRootSig->GetBufferSize(),
+            IID_PPV_ARGS(&m_RootSignature)));
+    }
+
+    void Level_Ch09_Crate::BuildDescriptorHeaps()
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc = {};
+        srvHeapDesc.NumDescriptors = 1;
+        srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        ThrowIfFailed(m_App->GetDevice()->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&m_SrvDescriptorHeap)));
+
+        CD3DX12_CPU_DESCRIPTOR_HANDLE hDescriptor(m_SrvDescriptorHeap->GetCPUDescriptorHandleForHeapStart());
+
+        auto woodCrateTex = m_Textures["woodCrateTex"]->Resource;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Format = woodCrateTex->GetDesc().Format;
+        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0;
+        srvDesc.Texture2D.MipLevels = woodCrateTex->GetDesc().MipLevels;
+        srvDesc.Texture2D.ResourceMinLODClamp = 0.0f;
+
+        m_App->GetDevice()->CreateShaderResourceView(woodCrateTex.Get(), &srvDesc, hDescriptor);
+    }
+
+    void Level_Ch09_Crate::BuildShadersAndInputLayout()
+    {
+        m_Shaders["standardVS"] = D3DUtil::CompileShader(L"Assets/Shaders/Ch09/Default.hlsl", nullptr, "VS", "vs_5_0");
+        m_Shaders["opaquePS"] = D3DUtil::CompileShader(L"Assets/Shaders/Ch09/Default.hlsl", nullptr, "PS", "ps_5_0");
+
+        m_InputLayout =
+        {
+            { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 }
+        };
+    }
+
+    void Level_Ch09_Crate::BuildBoxGeometry()
+    {
+        GeometryGenerator geoGen;
+        GeometryGenerator::MeshData box = geoGen.CreateBox(1.0f, 1.0f, 1.0f, 3);
+
+        SubmeshGeometry boxSubmesh;
+        boxSubmesh.IndexCount = (UINT)box.Indices32.size();
+        boxSubmesh.StartIndexLocation = 0;
+        boxSubmesh.BaseVertexLocation = 0;
+
+        std::vector<TexVertex> vertices(box.Vertices.size());
+
+        for (size_t i = 0; i < box.Vertices.size(); ++i)
+        {
+            vertices[i].Pos = box.Vertices[i].Position;
+            vertices[i].Normal = box.Vertices[i].Normal;
+            vertices[i].TexC = box.Vertices[i].TexC;
+        }
+
+        std::vector<std::uint16_t> indices = box.GetIndices16();
+
+        const UINT vbByteSize = (UINT)vertices.size() * sizeof(TexVertex);
+        const UINT ibByteSize = (UINT)indices.size() * sizeof(std::uint16_t);
+
+        auto geo = MakeUnique<MeshGeometry>();
+        geo->Name = "boxGeo";
+
+        ThrowIfFailed(D3DCreateBlob(vbByteSize, &geo->VertexBufferCPU));
+        CopyMemory(geo->VertexBufferCPU->GetBufferPointer(), vertices.data(), vbByteSize);
+
+        ThrowIfFailed(D3DCreateBlob(ibByteSize, &geo->IndexBufferCPU));
+        CopyMemory(geo->IndexBufferCPU->GetBufferPointer(), indices.data(), ibByteSize);
+
+        geo->VertexBufferGPU = D3DUtil::CreateDefaultBuffer(m_App->GetDevice(),
+            m_App->GetCommandList(), vertices.data(), vbByteSize, geo->VertexBufferUploader);
+
+        geo->IndexBufferGPU = D3DUtil::CreateDefaultBuffer(m_App->GetDevice(),
+            m_App->GetCommandList(), indices.data(), ibByteSize, geo->IndexBufferUploader);
+
+        geo->VertexByteStride = sizeof(TexVertex);
+        geo->VertexBufferByteSize = vbByteSize;
+        geo->IndexFormat = DXGI_FORMAT_R16_UINT;
+        geo->IndexBufferByteSize = ibByteSize;
+
+        geo->DrawArgs["box"] = boxSubmesh;
+
+        m_Geometries[geo->Name] = std::move(geo);
+    }
+
+    void Level_Ch09_Crate::BuildPSOs()
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC opaquePsoDesc = {};
+        opaquePsoDesc.InputLayout = { m_InputLayout.data(), static_cast<UINT>(m_InputLayout.size()) };
+        opaquePsoDesc.pRootSignature = m_RootSignature.Get();
+        opaquePsoDesc.VS = {
+            reinterpret_cast<BYTE*>(m_Shaders["standardVS"]->GetBufferPointer()),
+            m_Shaders["standardVS"]->GetBufferSize()
+        };
+        opaquePsoDesc.PS = {
+            reinterpret_cast<BYTE*>(m_Shaders["opaquePS"]->GetBufferPointer()),
+            m_Shaders["opaquePS"]->GetBufferSize()
+        };
+        opaquePsoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        opaquePsoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        opaquePsoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        opaquePsoDesc.SampleMask = UINT_MAX;
+        opaquePsoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        opaquePsoDesc.NumRenderTargets = 1;
+        opaquePsoDesc.RTVFormats[0] = m_App->GetBackBufferFormat();
+        opaquePsoDesc.SampleDesc.Count = m_App->Get4xMsaaState() ? 4 : 1;
+        opaquePsoDesc.SampleDesc.Quality = m_App->Get4xMsaaState() ? (m_App->Get4xMsaaQuality() - 1) : 0;
+        opaquePsoDesc.DSVFormat = m_App->GetDepthStencilFormat();
+
+        ThrowIfFailed(m_App->GetDevice()->CreateGraphicsPipelineState(&opaquePsoDesc, IID_PPV_ARGS(&m_OpaquePSO)));
+    }
+
+    void Level_Ch09_Crate::BuildFrameResources()
+    {
+        for (int i = 0; i < NumFrameResources; ++i)
+        {
+            m_FrameResources.push_back(MakeUnique<FrameResource>(
+                m_App->GetDevice(), 1,
+                static_cast<uint32>(m_AllRitems.size()),
+                static_cast<uint32>(m_Materials.size())));
+        }
+    }
+
+    void Level_Ch09_Crate::BuildMaterials()
+    {
+        auto woodCrate = MakeUnique<Material>();
+        woodCrate->Name = "woodCrate";
+        woodCrate->MatCBIndex = 0;
+        woodCrate->DiffuseSrvHeapIndex = 0;
+        woodCrate->DiffuseAlbedo = XMFLOAT4(1.0f, 1.0f, 1.0f, 1.0f);
+        woodCrate->FresnelR0 = XMFLOAT3(0.05f, 0.05f, 0.05f);
+        woodCrate->Roughness = 0.2f;
+
+        m_Materials["woodCrate"] = std::move(woodCrate);
+    }
+
+    void Level_Ch09_Crate::BuildRenderItems()
+    {
+        auto boxRitem = MakeUnique<RenderItem>();
+        boxRitem->ObjCBIndex = 0;
+        boxRitem->Mat = m_Materials["woodCrate"].get();
+        boxRitem->Geo = m_Geometries["boxGeo"].get();
+        boxRitem->PrimitiveType = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        boxRitem->IndexCount = boxRitem->Geo->DrawArgs["box"].IndexCount;
+        boxRitem->StartIndexLocation = boxRitem->Geo->DrawArgs["box"].StartIndexLocation;
+        boxRitem->BaseVertexLocation = boxRitem->Geo->DrawArgs["box"].BaseVertexLocation;
+        m_AllRitems.push_back(std::move(boxRitem));
+
+        for (auto& e : m_AllRitems)
+            m_OpaqueRitems.push_back(e.get());
+    }
+
+    void Level_Ch09_Crate::DrawRenderItems(ID3D12GraphicsCommandList* cmdList, const std::vector<RenderItem*>& items)
+    {
+        UINT objCBByteSize = D3DUtil::CalcConstantBufferByteSize(sizeof(ObjectConstants));
+        UINT matCBByteSize = D3DUtil::CalcConstantBufferByteSize(sizeof(MaterialConstants));
+
+        auto objectCB = m_CurrFrameResource->ObjectCB->Resource();
+        auto matCB = m_CurrFrameResource->MaterialCB->Resource();
+
+        for (size_t i = 0; i < items.size(); ++i)
+        {
+            auto ri = items[i];
+
+            auto vbv = ri->Geo->VertexBufferView();
+            auto ibv = ri->Geo->IndexBufferView();
+            cmdList->IASetVertexBuffers(0, 1, &vbv);
+            cmdList->IASetIndexBuffer(&ibv);
+            cmdList->IASetPrimitiveTopology(ri->PrimitiveType);
+
+            CD3DX12_GPU_DESCRIPTOR_HANDLE tex(m_SrvDescriptorHeap->GetGPUDescriptorHandleForHeapStart());
+            tex.Offset(ri->Mat->DiffuseSrvHeapIndex, m_CbvSrvDescriptorSize);
+
+            D3D12_GPU_VIRTUAL_ADDRESS objCBAddress = objectCB->GetGPUVirtualAddress() + ri->ObjCBIndex * objCBByteSize;
+            D3D12_GPU_VIRTUAL_ADDRESS matCBAddress = matCB->GetGPUVirtualAddress() + ri->Mat->MatCBIndex * matCBByteSize;
+
+            cmdList->SetGraphicsRootDescriptorTable(0, tex);
+            cmdList->SetGraphicsRootConstantBufferView(1, objCBAddress);
+            cmdList->SetGraphicsRootConstantBufferView(3, matCBAddress);
+
+            cmdList->DrawIndexedInstanced(ri->IndexCount, 1, ri->StartIndexLocation, ri->BaseVertexLocation, 0);
+        }
+    }
+
+    std::array<const CD3DX12_STATIC_SAMPLER_DESC, 6> Level_Ch09_Crate::GetStaticSamplers()
+    {
+        const CD3DX12_STATIC_SAMPLER_DESC pointWrap(
+            0,
+            D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+
+        const CD3DX12_STATIC_SAMPLER_DESC pointClamp(
+            1,
+            D3D12_FILTER_MIN_MAG_MIP_POINT,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+
+        const CD3DX12_STATIC_SAMPLER_DESC linearWrap(
+            2,
+            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+
+        const CD3DX12_STATIC_SAMPLER_DESC linearClamp(
+            3,
+            D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+
+        const CD3DX12_STATIC_SAMPLER_DESC anisotropicWrap(
+            4,
+            D3D12_FILTER_ANISOTROPIC,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            0.0f,
+            8);
+
+        const CD3DX12_STATIC_SAMPLER_DESC anisotropicClamp(
+            5,
+            D3D12_FILTER_ANISOTROPIC,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            0.0f,
+            8);
+
+        return {
+            pointWrap, pointClamp,
+            linearWrap, linearClamp,
+            anisotropicWrap, anisotropicClamp };
+    }
+
+} // namespace Framework
